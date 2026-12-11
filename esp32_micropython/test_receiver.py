@@ -4,7 +4,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from receiver import Receiver
 
@@ -118,6 +118,58 @@ class ServoTests(unittest.TestCase):
                 Servos((1, 1), 1000, 2000)
 
 
+class DisplayTests(unittest.TestCase):
+    def test_logo_is_centered_and_displayed(self):
+        events = []
+
+        class FakeDisplay:
+            def __init__(self, width, height, i2c):
+                events.append(("display", width, height, i2c))
+
+            def rotate(self, value):
+                events.append(("rotate", value))
+
+            def contrast(self, value):
+                events.append(("contrast", value))
+
+            def fill(self, value):
+                events.append(("fill", value))
+
+            def pixel(self, x, y, value):
+                events.append(("pixel", x, y, value))
+
+            def show(self):
+                events.append(("show",))
+
+        machine = types.SimpleNamespace(
+            Pin=lambda pin: pin,
+            I2C=lambda bus, **kwargs: (bus, kwargs),
+        )
+        modules = {"machine": machine,
+                   "ssd1306": types.SimpleNamespace(SH1106_I2C=FakeDisplay)}
+        bitmap = Path(__file__).with_name("res").joinpath("icon.mono").read_bytes()
+        with patch.dict(sys.modules, modules):
+            show_logo = runpy.run_path(str(Path(__file__).with_name("display.py")))["show_logo"]
+            with patch("builtins.open", mock_open(read_data=bitmap)):
+                show_logo((0, 1, 3, 4, 7))
+            with self.assertRaisesRegex(ValueError, "GPIO5 and GPIO6"):
+                show_logo((0, 6))
+            with patch("builtins.open", mock_open(read_data=b"short")):
+                with self.assertRaisesRegex(ValueError, "60x60"):
+                    show_logo((0, 1))
+
+        self.assertEqual(events[0], ("display", 128, 64,
+                                     (0, {"scl": 6, "sda": 5, "freq": 400000})))
+        self.assertEqual(events[1:4], [("rotate", 1), ("contrast", 255), ("fill", 0)])
+        pixels = {(x, y) for kind, x, y, value in events[4:-1]
+                  if kind == "pixel" and value == 1}
+        expected = {(34 + x, 2 + y) for y in range(60) for x in range(60)
+                    if bitmap[y * 8 + x // 8] & (0x80 >> (x % 8))}
+        self.assertTrue(expected)
+        self.assertEqual(pixels, expected)
+        self.assertEqual(events[-1], ("show",))
+
+
 class MainTests(unittest.TestCase):
     def test_receive_telemetry_timeout_and_cleanup(self):
         events = []
@@ -179,7 +231,7 @@ class MainTests(unittest.TestCase):
         modules = {
             "config": types.SimpleNamespace(AP_PASSWORD="some-pass", AP_SSID="test",
                                             SERVO_PINS=(1,), SERVO_MIN_US=1000,
-                                            SERVO_MAX_US=2000),
+                                            SERVO_MAX_US=2000, DISPLAY_ENABLED=True),
             "network": types.SimpleNamespace(WLAN=lambda _: FakeAP(), AP_IF=1,
                                              AUTH_WPA2_PSK=3),
             "select": types.SimpleNamespace(poll=FakePoll, POLLIN=1),
@@ -188,6 +240,8 @@ class MainTests(unittest.TestCase):
             "time": types.SimpleNamespace(ticks_ms=lambda: next(ticks),
                                           ticks_diff=lambda a, b: a - b),
             "servo": types.SimpleNamespace(Servos=FakeHardware),
+            "display": types.SimpleNamespace(
+                show_logo=lambda pins: events.append(("logo", pins))),
         }
         with patch.dict(sys.modules, modules):
             with self.assertRaises(KeyboardInterrupt):
@@ -199,6 +253,7 @@ class MainTests(unittest.TestCase):
         self.assertIn(("servo", [None] * 6), events)
         self.assertIn(("servo_close",), events)
         self.assertIn(("ap", False), events)
+        self.assertEqual(events[0], ("logo", (1,)))
 
 
 if __name__ == "__main__":

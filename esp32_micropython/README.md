@@ -9,16 +9,27 @@ the normal `tdc` telemetry message is sent with an empty telemetry list.
 
 1. Install a current official ESP32-C3 MicroPython firmware on the board.
 2. Copy `config_example.py` to `config.py`. Set a unique `AP_PASSWORD` of
-   8-63 printable ASCII characters and specify the GPIO numbers in `SERVO_PINS` in channel
-   order. `config.py` is ignored by Git; do not commit your password. Choose
-   pins only after checking your particular board's schematic: some pins are
-   used by flash, USB, boot strapping, or onboard components. No pins are
-   selected by default.
-3. Copy `config.py`, `servo.py`, `receiver.py`, and `main.py` to the board's
+   8-63 printable ASCII characters. The default `SERVO_PINS` maps channels
+   1-5 to GPIO0, GPIO1, GPIO3, GPIO4, and GPIO7, respectively, on a
+   typical ESP32-C3 Super Mini. Check your board's pinout before wiring, since
+   variants differ; adjust the tuple if necessary or remove trailing pins for
+   fewer outputs. `config.py` is ignored by Git; do not commit your password.
+   The defaults avoid GPIO2, GPIO8, and GPIO9 boot strapping pins, as well as
+   USB and serial pins.
+3. Copy `config.py`, `servo.py`, `receiver.py`, `display.py`, `ssd1306.py`,
+   `res/icon.mono`, and `main.py` to the board's
    filesystem using your preferred MicroPython tool, then reset it. The
    receiver starts automatically. Read the serial console for its AP address
    and errors; configure the existing controller to use that address and
    UDP port 30001.
+
+The example configuration enables a 128x64 SH1106 OLED using I2C0, with SDA
+on GPIO5 and SCL on GPIO6. It displays the supplied RocketColibri icon at
+startup; `res/icon.mono` is a monochrome conversion of `res/icon.png`. Keep
+both pins out of `SERVO_PINS` when the display is enabled. Set
+`DISPLAY_ENABLED = False` to use the receiver without the OLED; existing
+configurations without this setting remain display-disabled. The display
+driver must provide `SH1106_I2C` as in the supplied `ssd1306.py`.
 
 Use a suitable **separate regulated servo power supply** and connect its ground
 to the ESP32 ground. Check that the servo accepts a 3.3 V control signal; do not

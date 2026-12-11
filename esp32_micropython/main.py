@@ -16,6 +16,10 @@ def main():
     if not 8 <= len(password) <= 63 or any(c < 32 or c > 126 for c in password):
         raise ValueError("set AP_PASSWORD in config.py to 8-63 printable ASCII characters")
 
+    if getattr(config, "DISPLAY_ENABLED", False):
+        from display import show_logo
+        show_logo(config.SERVO_PINS)
+
     servos = Servos(config.SERVO_PINS, config.SERVO_MIN_US, config.SERVO_MAX_US)
     sock = None
     ap = None

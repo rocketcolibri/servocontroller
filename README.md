@@ -11,3 +11,6 @@ The ServoController currently supports the RaspberryPi, Linino-ONE and Arduino-Y
 
 The corresponding App for an Android tablet or smartphone can be found at:
 https://bitbucket.org/artvel/rocketcolibri
+
+An experimental ESP32-C3 MicroPython receiver is available in
+[esp32_micropython](esp32_micropython/README.md).

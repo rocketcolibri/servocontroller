@@ -16,9 +16,10 @@ def main():
     if not 8 <= len(password) <= 63 or any(c < 32 or c > 126 for c in password):
         raise ValueError("set AP_PASSWORD in config.py to 8-63 printable ASCII characters")
 
+    oled = None
     if getattr(config, "DISPLAY_ENABLED", False):
-        from display import show_logo
-        show_logo(config.SERVO_PINS)
+        from display import show_logo, show_status
+        oled = show_logo(config.SERVO_PINS)
 
     servos = Servos(config.SERVO_PINS, config.SERVO_MIN_US, config.SERVO_MAX_US)
     sock = None
@@ -28,6 +29,8 @@ def main():
         ap.active(True)
         ap.config(essid=config.AP_SSID, password=config.AP_PASSWORD,
                   authmode=network.AUTH_WPA2_PSK)
+        ap.ifconfig(("192.168.200.1", "255.255.255.0",
+                     "192.168.200.1", "192.168.200.1"))
         print("Access point:", config.AP_SSID, ap.ifconfig()[0])
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -36,6 +39,8 @@ def main():
         poll.register(sock, select.POLLIN)
         receiver = Receiver(servos, time.ticks_diff)
         last_telemetry = time.ticks_ms()
+        if oled is not None:
+            show_status(oled, len(ap.status("stations")), 0)
         while True:
             if poll.poll(50):
                 data, address = sock.recvfrom(1501)
@@ -48,6 +53,9 @@ def main():
             receiver.expire(now)
             if time.ticks_diff(now, last_telemetry) >= 1000:
                 last_telemetry = now
+                if oled is not None:
+                    show_status(oled, len(ap.status("stations")),
+                                receiver.connected_count(now))
                 payload = receiver.telemetry().encode("utf-8")
                 for ip in receiver.clients:
                     try:

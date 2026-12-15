@@ -78,9 +78,23 @@ class ReceiverTests(unittest.TestCase):
         self.assertNotIn("b", self.receiver.clients)
         self.assertIn("a", self.receiver.clients)
 
+    def test_connected_count_excludes_timeouts_and_recovers(self):
+        self.assertEqual(self.receiver.connected_count(0), 0)
+        self.send("a", "hello", 0)
+        self.send("a", "cdc", 1, channels=[500])
+        self.send("b", "hello", 0, now=500)
+        self.assertEqual(self.receiver.connected_count(2999), 2)
+        self.receiver.expire(3000)
+        self.assertEqual(self.receiver.connected_count(3000), 1)
+        self.assertIn("a", self.receiver.clients)
+        self.send("a", "cdc", 2, now=3001, channels=[500])
+        self.assertEqual(self.receiver.connected_count(3001), 2)
+        self.receiver.expire(3500)
+        self.assertEqual(self.receiver.connected_count(3500), 1)
+
 
 class ServoTests(unittest.TestCase):
-    def test_pwm_conversion_disabling_and_cleanup(self):
+    def test_android_commands_pwm_failsafe_disabling_and_cleanup(self):
         instances = []
 
         class FakePWM:
@@ -104,10 +118,23 @@ class ServoTests(unittest.TestCase):
             from servo import Servos
 
             servos = Servos((1, 2, 3), 1000, 2000)
-            servos.set([0, 500, 1000])
+            receiver = Receiver(servos, lambda now, previous: now - previous)
+            address = ("192.168.200.2", 49152)
+            receiver.handle(
+                b'{"v":1,"cmd":"hello","sequence":0,"user":"user"}', address, 0)
+            self.assertNotIn("activeip", json.loads(receiver.telemetry()))
+            receiver.handle(
+                b'{"v":1,"cmd":"cdc","sequence":1,"user":"user",'
+                b'"channels":[0,500,1000,0,0,0,0,0],'
+                b'"failsafe":[500,500,500,0,0,0,0,0]}', address, 20)
             self.assertEqual(instances[0].values[-1], ("ns", 1000000))
             self.assertEqual(instances[1].values[-1], ("ns", 1500000))
             self.assertEqual(instances[2].values[-1], ("ns", 2000000))
+            self.assertEqual(json.loads(receiver.telemetry())["activeip"],
+                             {"user": "user", "ip": "192.168.200.2"})
+            receiver.expire(3020)
+            self.assertTrue(all(pwm.values[-1] == ("ns", 1500000)
+                                for pwm in instances))
             servos.set([None])
             self.assertTrue(all(pwm.values[-1] == ("duty", 0) for pwm in instances))
             servos.close()
@@ -119,7 +146,7 @@ class ServoTests(unittest.TestCase):
 
 
 class DisplayTests(unittest.TestCase):
-    def test_logo_is_centered_and_displayed(self):
+    def test_logo_and_status_are_displayed(self):
         events = []
 
         class FakeDisplay:
@@ -138,6 +165,12 @@ class DisplayTests(unittest.TestCase):
             def pixel(self, x, y, value):
                 events.append(("pixel", x, y, value))
 
+            def fill_rect(self, x, y, width, height, value):
+                events.append(("fill_rect", x, y, width, height, value))
+
+            def text(self, value, x, y, color):
+                events.append(("text", value, x, y, color))
+
             def show(self):
                 events.append(("show",))
 
@@ -149,9 +182,10 @@ class DisplayTests(unittest.TestCase):
                    "ssd1306": types.SimpleNamespace(SH1106_I2C=FakeDisplay)}
         bitmap = Path(__file__).with_name("res").joinpath("icon.mono").read_bytes()
         with patch.dict(sys.modules, modules):
-            show_logo = runpy.run_path(str(Path(__file__).with_name("display.py")))["show_logo"]
+            display = runpy.run_path(str(Path(__file__).with_name("display.py")))
+            show_logo = display["show_logo"]
             with patch("builtins.open", mock_open(read_data=bitmap)):
-                show_logo((0, 1, 3, 4, 7))
+                oled = show_logo((0, 1, 3, 4, 7))
             with self.assertRaisesRegex(ValueError, "GPIO5 and GPIO6"):
                 show_logo((0, 6))
             with patch("builtins.open", mock_open(read_data=b"short")):
@@ -163,11 +197,21 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(events[1:4], [("rotate", 1), ("contrast", 255), ("fill", 0)])
         pixels = {(x, y) for kind, x, y, value in events[4:-1]
                   if kind == "pixel" and value == 1}
-        expected = {(34 + x, 2 + y) for y in range(60) for x in range(60)
+        expected = {(x, 2 + y) for y in range(60) for x in range(60)
                     if bitmap[y * 8 + x // 8] & (0x80 >> (x % 8))}
         self.assertTrue(expected)
         self.assertEqual(pixels, expected)
         self.assertEqual(events[-1], ("show",))
+        display["show_status"](oled, 12, 3)
+        display["show_status"](oled, 1, 0)
+        self.assertEqual(events[-8:], [
+            ("fill_rect", 64, 0, 64, 64, 0),
+            ("text", "WiFi:12", 64, 16, 1),
+            ("text", "RC:3", 64, 36, 1), ("show",),
+            ("fill_rect", 64, 0, 64, 64, 0),
+            ("text", "WiFi:1", 64, 16, 1),
+            ("text", "RC:0", 64, 36, 1), ("show",),
+        ])
 
 
 class MainTests(unittest.TestCase):
@@ -179,6 +223,7 @@ class MainTests(unittest.TestCase):
              ("1.2.3.4", 123)),
         ]
         ticks = iter([0, 0, 0, 0, 0, 1000, 3000])
+        stations = iter([[b"station"], [b"station", b"station2"], []])
 
         class FakeSocket:
             def bind(self, addr):
@@ -215,8 +260,15 @@ class MainTests(unittest.TestCase):
             def config(self, **kwargs):
                 events.append(("config", kwargs))
 
-            def ifconfig(self):
-                return ("192.168.4.1",)
+            def ifconfig(self, settings=None):
+                if settings is not None:
+                    events.append(("ifconfig", settings))
+                return ("192.168.200.1",)
+
+            def status(self, name):
+                if name != "stations":
+                    raise AssertionError(name)
+                return next(stations)
 
         class FakeHardware:
             def __init__(self, *args):
@@ -241,7 +293,9 @@ class MainTests(unittest.TestCase):
                                           ticks_diff=lambda a, b: a - b),
             "servo": types.SimpleNamespace(Servos=FakeHardware),
             "display": types.SimpleNamespace(
-                show_logo=lambda pins: events.append(("logo", pins))),
+                show_logo=lambda pins: events.append(("logo", pins)) or "oled",
+                show_status=lambda oled, wifi, clients:
+                    events.append(("status", oled, wifi, clients))),
         }
         with patch.dict(sys.modules, modules):
             with self.assertRaises(KeyboardInterrupt):
@@ -249,11 +303,73 @@ class MainTests(unittest.TestCase):
         sent = [event for event in events if event[0] == "send"]
         self.assertEqual(sent[0][1]["activeip"], {"user": "u", "ip": "1.2.3.4"})
         self.assertEqual(sent[0][2], ("1.2.3.4", 30001))
+        self.assertIn(("ifconfig", ("192.168.200.1", "255.255.255.0",
+                                   "192.168.200.1", "192.168.200.1")), events)
         self.assertIn(("servo", [500]), events)
         self.assertIn(("servo", [None] * 6), events)
         self.assertIn(("servo_close",), events)
         self.assertIn(("ap", False), events)
         self.assertEqual(events[0], ("logo", (1,)))
+        self.assertEqual([event for event in events if event[0] == "status"], [
+            ("status", "oled", 1, 0),
+            ("status", "oled", 2, 1),
+            ("status", "oled", 0, 0),
+        ])
+
+    def test_display_disabled_does_not_query_stations(self):
+        events = []
+
+        class FakeAP:
+            def active(self, state):
+                events.append(("ap", state))
+
+            def config(self, **kwargs):
+                pass
+
+            def ifconfig(self, settings=None):
+                return ("192.168.200.1",)
+
+        class FakeSocket:
+            def bind(self, addr):
+                pass
+
+            def close(self):
+                events.append(("close",))
+
+        class FakePoll:
+            def register(self, sock, flags):
+                pass
+
+            def poll(self, timeout):
+                raise KeyboardInterrupt
+
+        class FakeHardware:
+            def __init__(self, *args):
+                pass
+
+            def close(self):
+                events.append(("servo_close",))
+
+        modules = {
+            "config": types.SimpleNamespace(AP_PASSWORD="some-pass", AP_SSID="test",
+                                            SERVO_PINS=(1,), SERVO_MIN_US=1000,
+                                            SERVO_MAX_US=2000, DISPLAY_ENABLED=False),
+            "network": types.SimpleNamespace(WLAN=lambda _: FakeAP(), AP_IF=1,
+                                             AUTH_WPA2_PSK=3),
+            "select": types.SimpleNamespace(poll=FakePoll, POLLIN=1),
+            "socket": types.SimpleNamespace(socket=lambda *args: FakeSocket(),
+                                            AF_INET=1, SOCK_DGRAM=2),
+            "time": types.SimpleNamespace(ticks_ms=lambda: 0,
+                                          ticks_diff=lambda a, b: a - b),
+            "servo": types.SimpleNamespace(Servos=FakeHardware),
+            "display": None,
+        }
+        with patch.dict(sys.modules, modules):
+            with self.assertRaises(KeyboardInterrupt):
+                runpy.run_path(str(Path(__file__).with_name("main.py")))
+        self.assertIn(("servo_close",), events)
+        self.assertIn(("close",), events)
+        self.assertIn(("ap", False), events)
 
 
 if __name__ == "__main__":

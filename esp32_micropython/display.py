@@ -19,5 +19,13 @@ def show_logo(servo_pins):
     for y in range(60):
         for x in range(60):
             if bitmap[y * 8 + x // 8] & (0x80 >> (x % 8)):
-                oled.pixel(34 + x, 2 + y, 1)
+                oled.pixel(x, 2 + y, 1)
+    oled.show()
+    return oled
+
+
+def show_status(oled, wifi_count, client_count):
+    oled.fill_rect(64, 0, 64, 64, 0)
+    oled.text("WiFi:{}".format(wifi_count), 64, 16, 1)
+    oled.text("RC:{}".format(client_count), 64, 36, 1)
     oled.show()

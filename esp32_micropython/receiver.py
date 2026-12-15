@@ -91,6 +91,10 @@ class Receiver:
                 else:
                     del self.clients[ip]
 
+    def connected_count(self, now):
+        return sum(1 for client in self.clients.values()
+                   if self.ticks_diff(now, client["last"]) < TIMEOUT_MS)
+
     def telemetry(self):
         active = self.clients.get(self.active)
         message = {

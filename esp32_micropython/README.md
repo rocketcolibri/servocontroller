@@ -100,3 +100,138 @@ thorough testing. MicroPython and Wi-Fi can experience timing pauses.
 Host-side protocol tests can be run from the repository root with
 `python3 -m unittest discover -s esp32_micropython -p 'test_*.py'`.
 They do not replace testing on an ESP32-C3.
+
+## Linux / Android emulator simulation
+
+The simulator runs the real [receiver](receiver.py) and [servo mapping](servo.py)
+on **Unix MicroPython**, replacing only GPIO/PWM with console output. No ESP32,
+access point, OLED, or physical servos are needed. Board configuration and
+Android production defaults are unchanged; `config.py` is not used. The Android
+debug manifest declares the local-network permission needed by API 37 emulators.
+
+### Prerequisites and launch
+
+On Ubuntu, install the Unix interpreter with `sudo apt-get install micropython`.
+An Android SDK with an emulator system image and an AVD is also required.
+Android Studio is installed locally at `/opt/android-studio`; its Device Manager
+can create/start an AVD. The existing SDK is at `$HOME/Android/Sdk`.
+
+1. Start an emulator in Android Studio's Device Manager, or in a terminal:
+
+   ```sh
+   export ANDROID_HOME="$HOME/Android/Sdk"
+   "$ANDROID_HOME/emulator/emulator" -list-avds
+   "$ANDROID_HOME/emulator/emulator" -avd Medium_Phone
+   ```
+
+   Replace `Medium_Phone` if using another AVD. Wait for Android to finish booting.
+   KVM access is recommended for usable performance on Linux.
+
+2. Build and install the app from the sibling Android project:
+
+   ```sh
+   cd /path/to/RocketColibri/rocketcolibri
+   export ANDROID_HOME="$HOME/Android/Sdk"
+   export JAVA_HOME=/opt/android-studio/jbr
+   ./gradlew --no-daemon -Porg.gradle.java.installations.paths="$JAVA_HOME" -Porg.gradle.java.installations.auto-detect=false assembleDebug
+   "$ANDROID_HOME/platform-tools/adb" devices
+   "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 install -r app/build/outputs/apk/debug/app-debug.apk
+   "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 shell am start -n ch.hsr.rocketcolibri/.activity.DesktopActivity
+   ```
+
+   The explicit JDK selection avoids reusing a Gradle daemon running the
+   VS Code Java extension's bundled JRE, which lacks `jlink`.
+   APK installation is per AVD: another emulator (even if it also appears as
+   `emulator-5554`) does not inherit the app. If the launcher reports that
+   RocketColibri is not installed, repeat the install command for that emulator.
+
+3. In a separate terminal, from this directory:
+
+   ```sh
+   bash simulate-android.sh emulator-5554
+   ```
+
+   Use the serial printed by `adb devices` if different. The script detects the
+   emulator IPv4 address, grants the debug app's local-network permission on
+   API 37+, adds UDP telemetry forwarding, and starts MicroPython.
+   It does not start, stop, wipe, or reinstall an emulator. Ctrl+C stops the
+   receiver, disables simulated outputs, and removes its forwarding rule.
+
+### App settings and verification
+
+Create a separate simulation model so hardware connection settings are retained.
+Add/use a **RocketColibri Wifi** connection, set receiver IP **10.0.2.2** and
+port **30001**, and disable **Autoconnect**. Do not select the HobbyKing protocol
+or try to associate with the ESP32 SSID. Leave the emulator's normal network
+enabled, then enable the app's Wi-Fi toggle. Wait for observe mode and enable
+operate mode. Assign a slider/joystick to channel 1-5 and move it.
+
+To edit an existing connection, open the bottom menu with its handle, enable
+customization, close the menu, tap the connection widget, and select its edit
+icon. **Automatic WPA connection** is the settings screen's Autoconnect switch.
+Save with **OK**, then leave customization to access Wi-Fi/Operate controls.
+
+The receiver prints JSON `pwm` events only when a pulse changes, with `gpio`,
+`frequency_hz`, and `pulse_us`. Channels 1-5 map to GPIO0, GPIO1, GPIO3, GPIO4,
+and GPIO7. Values 0/500/1000 produce pulses of 1000/1500/2000 us. A pulse of
+zero means disabled, not channel value zero. Status lines report the number of
+recent clients and the active controller IP.
+
+To test signal loss, close/force-stop the app without first leaving operate mode:
+
+```sh
+"$HOME/Android/Sdk/platform-tools/adb" -s emulator-5554 shell am force-stop ch.hsr.rocketcolibri
+```
+
+After three seconds, `Control timeout` is printed and configured failsafe pulses
+are applied; channels without a failsafe are disabled. Leaving operate mode
+normally sends `hello` and applies failsafe immediately. Restart the simulator
+between independent sessions: the real receiver retains ownership and sequence
+numbers after a timeout, so a restarted app can otherwise be locked out.
+Recheck the model's IP and Autoconnect after force-stopping: in testing, recent
+model edits were not retained across an abrupt process stop.
+
+### Networking and limits
+
+```text
+Android commands -> 10.0.2.2:30001 -> Linux 127.0.0.1:30001
+Linux telemetry  -> 127.0.0.1:30002 -> emulator UDP redirect -> Android :30001
+```
+
+`adb forward`/`adb reverse` do not provide this UDP path. The launcher instead
+uses the emulator console's `redir add udp:30002:30001`. Port 30002 avoids
+colliding with the receiver's command listener. Both Linux ports must be free.
+The listener is loopback-only; do not expose this unauthenticated simulator on
+a LAN.
+
+NAT hides the Android source IP. The simulator supplies the detected emulator
+IP to the receiver so the unchanged Android app recognizes `activeip` as itself.
+This intentionally supports **one emulator/controller**, not multi-client
+ownership testing. If Android has multiple active IPv4 interfaces, verify the
+IP selected by the script matches the app's first non-loopback interface.
+For manual setup, add the UDP redirect and run
+`micropython simulate.py EMULATOR_IPV4`; remove it afterward with
+`adb -s emulator-5554 emu redir del udp:30002`.
+
+If forwarding already exists (for example after a killed terminal), inspect
+`adb -s emulator-5554 emu redir list` and remove only the stale `udp:30002` rule
+before restarting. If no client appears, check the app IP/port, Autoconnect,
+protocol, and Wi-Fi toggle. If observe mode works but control is locked out,
+check the emulator IP and restart the simulator to clear old sessions.
+
+On Android 17 / API 37, UDP to local addresses fails with `EPERM` unless
+`ACCESS_LOCAL_NETWORK` is declared and granted. Install the **debug APK built
+from this checkout** before running the launcher. Only the debug manifest
+declares this permission; the launcher grants it with `adb shell pm grant`.
+It does not disable Android's network protections globally. Release builds
+still need a separate production permission-request flow for API 37 devices.
+See [Android local network permission](https://developer.android.com/privacy-and-security/local-network-permission).
+
+This tests UDP protocol handling, ownership, channel mapping, and timeout logic.
+It does **not** simulate ESP32 timing, radio behavior, PWM electronics, OLED,
+or real actuator safety. Always perform separate hardware tests.
+
+The host-side unittest command above also runs a real Unix MicroPython
+subprocess test on temporary UDP ports when `micropython` is installed (otherwise
+that case is reported as skipped). It checks registration, controller identity,
+control, failsafe pulse output, and shutdown.

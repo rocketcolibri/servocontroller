@@ -1,12 +1,18 @@
 import json
 import runpy
+import shutil
+import signal
+import socket
+import subprocess
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import mock_open, patch
 
 from receiver import Receiver
+import simulate
 
 
 class FakeServos:
@@ -143,6 +149,95 @@ class ServoTests(unittest.TestCase):
                 Servos((), 1000, 2000)
             with self.assertRaises(ValueError):
                 Servos((1, 1), 1000, 2000)
+
+
+class SimulationTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("micropython"), "Unix MicroPython is not installed")
+    def test_unix_micropython_udp_control_timeout_and_shutdown(self):
+        with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation,
+              socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as telemetry):
+            reservation.bind(("127.0.0.1", 0))
+            command_port = reservation.getsockname()[1]
+            telemetry.bind(("127.0.0.1", 0))
+            telemetry.settimeout(0.5)
+            code = (
+                "import simulate\n"
+                "simulate.COMMAND_PORT = {}\n"
+                "simulate.TELEMETRY_PORT = {}\n"
+                "try:\n"
+                "    simulate.run('10.0.2.15')\n"
+                "except KeyboardInterrupt:\n"
+                "    pass\n"
+            ).format(command_port, telemetry.getsockname()[1])
+            reservation.close()
+            process = subprocess.Popen(
+                ["micropython", "-c", code], cwd=Path(__file__).parent,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as command:
+                    def send(name, sequence, **fields):
+                        message = dict(v=1, cmd=name, sequence=sequence,
+                                       user="simulation-test", **fields)
+                        command.sendto(json.dumps(message).encode(),
+                                       ("127.0.0.1", command_port))
+
+                    for sequence in range(10):
+                        send("hello", sequence)
+                        try:
+                            message = json.loads(telemetry.recv(1500))
+                            break
+                        except socket.timeout:
+                            if process.poll() is not None:
+                                self.fail(process.communicate()[0])
+                    else:
+                        self.fail("Unix MicroPython did not return telemetry")
+                    identity = {"user": "simulation-test", "ip": "10.0.2.15"}
+                    self.assertEqual(message["passiveip"], [identity])
+                    telemetry.settimeout(2)
+                    send("cdc", 10, channels=[0, 500, 1000],
+                         failsafe=[250, 500, 750])
+                    self.assertEqual(json.loads(telemetry.recv(1500))["activeip"],
+                                     identity)
+                    time.sleep(3.2)
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                try:
+                    output = process.communicate(timeout=5)[0]
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    output = process.communicate()[0]
+                    self.fail("Unix MicroPython did not stop:\n" + output)
+            self.assertEqual(process.returncode, 0, output)
+            self.assertIn("Control timeout: 10.0.2.15", output)
+            events = [json.loads(line) for line in output.splitlines()
+                      if line.startswith("{")]
+            pulses = [event["pulse_us"] for event in events
+                      if event["event"] == "pwm" and event["gpio"] == 0]
+            self.assertEqual(pulses, [0, 1000, 1250, 0])
+
+    def test_real_servo_mapping_logs_changes_and_disables_on_cleanup(self):
+        events = []
+        with patch.dict(sys.modules, {"machine": simulate}):
+            servo_module = runpy.run_path(str(Path(__file__).with_name("servo.py")))
+        with patch("builtins.print", side_effect=lambda value: events.append(json.loads(value))):
+            servos = servo_module["Servos"]((0, 1, 3), 1000, 2000)
+            servos.set([0, 500, 1000])
+            count = len(events)
+            servos.set([0, 500, 1000])
+            self.assertEqual(len(events), count)
+            self.assertEqual([event["pulse_us"] for event in events[-3:]],
+                             [1000, 1500, 2000])
+            self.assertEqual([event["gpio"] for event in events[-3:]], [0, 1, 3])
+            servos.close()
+        self.assertEqual([event["pulse_us"] for event in events[-3:]], [0, 0, 0])
+        self.assertTrue(all(event["frequency_hz"] == 50 for event in events))
+
+    def test_unsupported_pwm_duty_fails_explicitly(self):
+        with patch("builtins.print"):
+            pwm = simulate.PWM(simulate.Pin(0), freq=50, duty_u16=0)
+        with self.assertRaisesRegex(ValueError, "duty_u16"):
+            pwm.duty_u16(100)
 
 
 class DisplayTests(unittest.TestCase):

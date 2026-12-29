@@ -24,8 +24,15 @@ def show_logo(servo_pins):
     return oled
 
 
-def show_status(oled, wifi_count, client_count):
+def show_status(oled, ip_address, client_count):
     oled.fill_rect(64, 0, 64, 64, 0)
-    oled.text("WiFi:{}".format(wifi_count), 64, 16, 1)
-    oled.text("RC:{}".format(client_count), 64, 36, 1)
+    oled.text("RC:{}".format(client_count), 64, 4, 1)
+    oled.text("IP:", 64, 20, 1)
+    octets = str(ip_address).split(".")
+    if len(octets) != 4:
+        oled.text(str(ip_address), 64, 36, 1)
+        oled.show()
+        return
+    oled.text(".".join(octets[:2]) + ".", 64, 36, 1)
+    oled.text(".".join(octets[2:]), 64, 52, 1)
     oled.show()

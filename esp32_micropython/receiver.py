@@ -1,7 +1,10 @@
 import json
 
+from connection_fsm import ConnectionFsm
 
-TIMEOUT_MS = 3000
+
+TIMER_INTERVAL_MS = 1000
+MAX_TIMEOUT_TIME = 3
 MAX_CLIENTS = 8
 MAX_PROTOCOL_CHANNELS = 8
 
@@ -16,6 +19,8 @@ class Receiver:
         self.telemetry_sequence = 0
 
     def handle(self, data, address, now):
+        ip = address[0]
+        client = self.clients.get(ip)
         try:
             message = json.loads(data)
         except ValueError as exc:
@@ -23,26 +28,32 @@ class Receiver:
             return
         if not isinstance(message, dict):
             print("Invalid message: expected object")
+            self._invalid(client)
             return
         command = message.get("cmd")
         sequence = message.get("sequence")
         user = message.get("user")
-        if (message.get("v") != 1 or command not in ("hello", "cdc")
+        if (message.get("v") != 1 or not isinstance(command, str)
                 or not isinstance(user, str) or not user
                 or type(sequence) is not int or sequence < 0):
-            print("Invalid message header from", address[0])
+            print("Invalid message header from", ip)
+            self._invalid(client)
             return
 
-        ip = address[0]
-        client = self.clients.get(ip)
         if client is None:
-            if command != "hello" or len(self.clients) >= MAX_CLIENTS:
-                print("Client must send hello first or client limit reached:", ip)
+            if len(self.clients) >= MAX_CLIENTS:
+                print("Client limit reached:", ip)
                 return
-            client = {"user": user, "sequence": -1, "last": now, "state": "identified"}
-            self.clients[ip] = client
+            client = {
+                "ip": ip, "user": user, "sequence": 0, "last": now,
+                "timer_last": now, "timer_remainder": 0, "timeout": 0,
+            }
+            client["fsm"] = ConnectionFsm(
+                client, self._add, self._activate, self._release,
+                self._remove, self._delete, self._set_failsafe)
         if client["user"] != user or sequence <= client["sequence"]:
             print("Invalid user or sequence from", ip)
+            self._invalid(client)
             return
 
         if command == "cdc":
@@ -51,22 +62,65 @@ class Receiver:
             if channels is None or failsafe is False:
                 print("Invalid servo positions from", ip)
                 return
-            if self.active is None:
-                self.active = ip
-                self.failsafe = [None] * 6
-            if self.active == ip:
+            # Passive clients cannot steal ownership; the owner can recover.
+            if self.active is None or self.active == ip:
+                client["fsm"].execute("cdc")
+                if client["fsm"].deleted:
+                    print("Client must send hello first:", ip)
+                    return
+            applied = client["fsm"].state == "active"
+            if applied:
                 self.servos.set(channels)
                 if failsafe is not None:
                     for i, position in enumerate(failsafe[:6]):
                         self.failsafe[i] = position
-                client["state"] = "active"
-        elif self.active == ip:
-            self.servos.set(self.failsafe)
-            self.active = None
-            client["state"] = "identified"
+            print("Command received:", command, "from", ip, "sequence", sequence,
+                  "channels", channels, "user", user, "port", address[1],
+                  "failsafe", failsafe, "applied", applied)
+        elif command == "hello":
+            released = self.active == ip
+            client["fsm"].execute("hello")
+            if released:
+                print("Command received:", command, "from", ip, "sequence", sequence,
+                      "user", user, "port", address[1], "control released")
+            else:
+                print("Command received:", command, "from", ip, "sequence", sequence,
+                      "user", user, "port", address[1])
+        else:
+            print("Unknown command:", command, "from", ip)
 
         client["sequence"] = sequence
         client["last"] = now
+        client["timeout"] = 0
+
+    @staticmethod
+    def _invalid(client):
+        if client is not None:
+            client["fsm"].execute("invalid")
+
+    def _add(self, fsm):
+        client = fsm.connection
+        self.clients[client["ip"]] = client
+
+    def _activate(self, fsm):
+        self.active = fsm.connection["ip"]
+
+    def _release(self, fsm):
+        self.active = None
+
+    def _remove(self, fsm):
+        ip = fsm.connection["ip"]
+        if self.active == ip:
+            self.active = None
+        del self.clients[ip]
+
+    @staticmethod
+    def _delete(fsm):
+        fsm.connection = None
+
+    def _set_failsafe(self, fsm):
+        self.servos.set(self.failsafe)
+        print("Control timeout:", fsm.connection["ip"])
 
     @staticmethod
     def _positions(value, required):
@@ -82,18 +136,21 @@ class Receiver:
     def expire(self, now):
         for ip in list(self.clients):
             client = self.clients[ip]
-            if self.ticks_diff(now, client["last"]) >= TIMEOUT_MS:
-                if ip == self.active:
-                    if client["state"] != "failsafe":
-                        self.servos.set(self.failsafe)
-                        client["state"] = "failsafe"
-                        print("Control timeout:", ip)
+            elapsed = (self.ticks_diff(now, client["timer_last"])
+                       + client["timer_remainder"])
+            if elapsed >= TIMER_INTERVAL_MS:
+                client["timer_last"] = now
+                client["timer_remainder"] = elapsed % TIMER_INTERVAL_MS
+                # Like timerfd, a delayed poll delivers one callback, not a replay.
+                if client["timeout"] == MAX_TIMEOUT_TIME:
+                    client["fsm"].execute("timeout")
                 else:
-                    del self.clients[ip]
+                    client["timeout"] += 1
 
     def connected_count(self, now):
+        self.expire(now)
         return sum(1 for client in self.clients.values()
-                   if self.ticks_diff(now, client["last"]) < TIMEOUT_MS)
+                   if client["fsm"].state != "failsafe")
 
     def telemetry(self):
         active = self.clients.get(self.active)
